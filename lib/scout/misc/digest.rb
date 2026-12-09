@@ -8,8 +8,9 @@ module Misc
       case obj
       when String
           if Path.is_filename?(obj) && Open.exists?(obj)
-            @@digest_str_cache ||= {}
-            @@digest_str_cache[obj] ||= Path.setup(obj).digest_str
+            # A pathname does not identify immutable contents. Re-evaluate the
+            # Path digest so writes/replacements in this process are visible.
+            Path.setup(obj).digest_str
           else
             obj.dup
           end
@@ -88,21 +89,28 @@ module Misc
     file = File.expand_path(file)
 
     stat = File.stat(file)
-
-    if %w[fifo socket].include?(stat.ftype)
-      return "nonregular-#{stat.ftype}-#{stat.dev}:#{stat.ino}:#{stat.mode}"
+    ftype = stat.ftype
+    if %w[fifo socket].include?(ftype)
+      return "nonregular-#{ftype}-#{stat.dev}:#{stat.ino}:#{stat.mode}"
     end
 
+    # Sidecars are optional precomputed digests, not authoritative identities
+    # for files changed since they were written. ctime also catches replacement
+    # or a write followed by restoration of the original mtime.
     md5_file = file + '.md5'
-
-    if stat.file? && File.file?(md5_file)
-      md5_stat = File.stat(md5_file)
-
-      if md5_stat.mtime >= [stat.mtime, stat.ctime].max
-        return Open.read(md5_file).strip
+    if stat.file?
+      begin
+        md5_stat = File.stat(md5_file)
+        if md5_stat.file? && md5_stat.mtime >= [stat.mtime, stat.ctime].max
+          return Open.read(md5_file).strip
+        end
+      rescue Errno::ENOENT, Errno::ENOTDIR
+        # The optional sidecar does not exist (or disappeared).
       end
     end
 
+    # Retain the existing large-file sampling policy and digest identities.
+    # This is approximate: it does not detect changes outside sampled regions.
     if stat.size > 10_000_000
       fast_file_md5(file)
     else
