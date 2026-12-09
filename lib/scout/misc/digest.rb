@@ -87,15 +87,23 @@ module Misc
     file = file.find if Path === file
     file = File.expand_path(file)
 
-    if Open.exist? file + '.md5'
-      return Open.read(file + '.md5').strip
+    stat = File.stat(file)
+
+    if %w[fifo socket].include?(stat.ftype)
+      return "nonregular-#{stat.ftype}-#{stat.dev}:#{stat.ino}:#{stat.mode}"
     end
 
-    ftype = File.ftype(file) if File.exist?(file)
-    if %w[fifo socket].include?(ftype)
-      stat = File.stat(file)
-      "nonregular-#{ftype}-#{stat.dev}:#{stat.ino}:#{stat.mode}"
-    elsif File.size(file) > 10_000_000
+    md5_file = file + '.md5'
+
+    if stat.file? && File.file?(md5_file)
+      md5_stat = File.stat(md5_file)
+
+      if md5_stat.mtime >= [stat.mtime, stat.ctime].max
+        return Open.read(md5_file).strip
+      end
+    end
+
+    if stat.size > 10_000_000
       fast_file_md5(file)
     else
       file_md5(file)
