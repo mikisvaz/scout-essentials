@@ -48,8 +48,11 @@ module Misc
         Thread.pass
       end
 
-      try += 1
-      retry if try <= times
+      if try <= times
+        try += 1
+        retry
+      end
+
       raise $!
     end
   end
