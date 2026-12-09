@@ -12,6 +12,23 @@ class TestClass < Test::Unit::TestCase
     assert_equal 2, a[:b]
   end
 
+  def test_key
+    h = IndiferentHash.setup({})
+    h[:a] = 1
+    h["b"] = 2
+
+    assert_equal true, h.key?(:a)
+    assert_equal true, h.key?("a")
+    assert_equal true, h.key?("b")
+    assert_equal true, h.key?(:b)
+
+    assert_equal false, h.key?(:c)
+    assert_equal false, h.key?("c")
+
+    assert_equal true, h.has_key?(:b)
+    assert_equal true, h.member?("a")
+  end
+
   def test_case_insensitive_hash
     a = {:a => 1, "b" => 2}
     a.extend CaseInsensitiveHash

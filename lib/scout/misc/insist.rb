@@ -49,7 +49,7 @@ module Misc
       end
 
       try += 1
-      retry if try < times
+      retry if try <= times
       raise $!
     end
   end

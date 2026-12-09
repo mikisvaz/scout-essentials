@@ -16,6 +16,9 @@ scout-essentials=/$PWD filter="*.rb *.txt *.md *.conf *.yaml" {
   cortex_coder.analyze
 
   testing_basics
+
+  indiferent_hash
+
  }
  doc=doc{
   Improvements.md

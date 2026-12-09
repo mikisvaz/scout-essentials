@@ -76,6 +76,16 @@ module IndiferentHash
     end
   end
 
+  # Hash defines +key?+, +has_key?+ and +member?+ as aliases of the same
+  # underlying method as +include?+; overriding +include?+ here does not
+  # rebind them, so they need their own indiferent lookups
+  def key?(key)
+    include?(key)
+  end
+
+  alias_method :has_key?, :key?
+  alias_method :member?, :key?
+
   def delete(key)
     case key
     when Symbol, Module

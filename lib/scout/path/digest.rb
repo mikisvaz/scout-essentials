@@ -14,7 +14,7 @@ module Path
       else
         "Directory MD5: #{Misc.digest_str(files)}"
       end
-    when self.located? && File.exist?(self)
+    when self.located? && Open.exist?(self)
       "File MD5: #{Misc.digest_file(self)}"
     else
       '\'' + self << '\''
