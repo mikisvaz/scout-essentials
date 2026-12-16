@@ -46,44 +46,36 @@ left with `{:x=>1}`).
 
 `string2hash(string, sep="#")` splits on `sep`, then per pair applies, in
 order: bare key => `true`; `:sym` values; `/regex/`; quoted strings;
-`Integer`; `Float`; `"true"`; else the raw String
-(`lib/scout/indiferent_hash/options.rb:96-114`). Note `"false"` is *not*
-in the coercion list — see the asymmetry below.
+`Integer`; `Float`; `"true"` and `"false"` as booleans; else the raw String
+(`lib/scout/indiferent_hash/options.rb`). Quoted strings are handled before
+boolean coercion in `string2hash`.
 
 `parse_options(str)` scans `key=value` pairs on whitespace
 (`/\w+=(\"[^\"]*\"|[^\s\"]+)/`), strips surrounding quotes, and splits a
-value containing a comma into an Array. Its coercion ladder is shorter than
-`string2hash`'s: `true`/`false` are **not** special-cased at all, so both
-survive as Strings (`parse_options('a=false')` => `{"a"=>"false"}`,
+value containing a comma into an Array. Its scalar coercion includes
+`true` and `false` after quote stripping (
 `parse_options('a=1,b=2')` => `{"a"=>["1", "b=2"]}` — the comma split eats
 the second pair — and `parse_options('a="x y"')` => `{"a"=>"x y"}`).
 `print_options(options)` is the inverse, re-quoting values with spaces.
 
-**Known asymmetry (bug candidate).** In `string2hash`, the `== "false"`
-branch (`options.rb:110`) is dead code for the plain case: `a=false` goes
-through `options[key] = value` and the String survives. The only way the
-branch is reached is when `false` is the *value* of a pair that the default
-`#` separator has already split off — and the executed result is still
-the executed result is still `"false"` in every form.
-`parse_options` has no boolean branches at all. `Scout::Config.get`, by
-contrast, turns a stored `'false'` into the boolean `false` (see
-[Configuration.md](Configuration.md)).
+**Compatibility:** both decoders now retain an unquoted `false` as the
+boolean `false`. Previously the false assignment short-circuited `and next`,
+so the following raw String assignment overwrote it. Code relying on the
+accidental truthiness of the String `"false"` must be corrected.
 
 ```text
 string2hash('a=true')            => {"a"=>true}
-string2hash('a=false')           => {"a"=>"false"}
-string2hash('a=false#b=1')       => {"a"=>"false", "b"=>1}
+string2hash('a=false')           => {"a"=>false}
+string2hash('a="false"')         => {"a"=>"false"}
+string2hash('a=false#b=1')       => {"a"=>false, "b"=>1}
 parse_options('a=true')          => {"a"=>true}
-parse_options('a=false')         => {"a"=>"false"}
+parse_options('a=false')         => {"a"=>false}
 Scout::Config.get('fc')          => false     (set from the String 'false')
 ```
 
-So a boolean-looking option that arrives through a string carries no
-guarantee of being a boolean: check the specific path, and treat values
-coming out of `parse_options` as Strings unless you coerce them yourself.
-(`string2hash` also expects `#`-separated pairs; `'a=false b=1'` is a
+`string2hash` expects `#`-separated pairs; `'a=false b=1'` is a
 single pair because the separator never appears — the value is the literal
-`"false b=1"`.)
+`"false b=1"`.
 
 ### `serializable`
 

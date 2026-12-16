@@ -108,7 +108,10 @@ module IndiferentHash
       options[key] = value.to_i and next if value =~ /^\d+$/
       options[key] = value.to_f and next if value =~ /^\d*\.\d+$/
       options[key] = true and next if value == "true"
-      options[key] = false and next if value == "false"
+      if value == "false"
+        options[key] = false
+        next
+      end
       options[key] = value
     end
 
@@ -146,7 +149,10 @@ module IndiferentHash
       options[key] = value.to_i and next if value =~ /^\d+$/
       options[key] = value.to_f and next if value =~ /^\d*\.\d+$/
       options[key] = true and next if value == "true"
-      options[key] = false and next if value == "false"
+      if value == "false"
+        options[key] = false
+        next
+      end
       options[key] = value
     end
 
