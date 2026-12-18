@@ -101,11 +101,22 @@ module Persist
           if IO === res || StringIO === res
             tee_copies = options[:tee_copies] || 1
             main, *copies = Open.tee_stream_thread_multiple res, tee_copies + 1
-            main.lock = lock
             t = Thread.new do
               Thread.current.report_on_exception = false
-              Thread.current["name"] = "file saver: " + file
-              Open.sensible_write(file, main)
+              # The saver owns the transferred lock through publication.
+              # Input EOF may precede the rename, or setup may fail before read.
+              begin
+                Thread.current["name"] = "file saver: " + file
+                Open.sensible_write(file, main)
+              rescue Exception => error
+                begin
+                  main.abort(error) unless main.aborted?
+                ensure
+                  raise error
+                end
+              ensure
+                lock.unlock if lock && lock.locked?
+              end
             end
             Thread.pass until t["name"]
             copies.each_with_index do |copy,i|

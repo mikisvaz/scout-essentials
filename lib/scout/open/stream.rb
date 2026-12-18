@@ -29,7 +29,7 @@ module Open
       consumer_thread = Thread.new(Thread.current) do |parent|
         Thread.current["name"] = "Consumer #{Log.fingerprint io}"
         Thread.current.report_on_exception = false
-        consume_stream(io, false, into, into_close)
+        consume_stream(io, false, into, into_close, clean, &block)
       end
 
       io.threads.push(consumer_thread) if io.respond_to?(:threads)
@@ -50,17 +50,25 @@ module Open
           dir = File.dirname(into)
           Open.mkdir dir unless File.exist?(dir)
           into_path, into = into, File.open(into, 'w')
+          into_close = true
         end
 
         into_close = false unless into.respond_to? :close
 
-        begin
-          while c = io.readpartial(BLOCK_SIZE)
-            into << c if into
-            last_c = c if c
-            break if io.closed?
+        last_c = nil
+        while true
+          begin
+            c = io.readpartial(BLOCK_SIZE)
+          rescue EOFError
+            break
+          rescue IOError
+            raise unless io.closed?
+            break
           end
-        rescue EOFError, IOError
+          break unless c
+          into << c if into
+          last_c = c
+          break if io.closed?
         end
 
         io.join if io.respond_to? :join
@@ -74,14 +82,14 @@ module Open
         Thread.current["exception"] = true
         Log.low "Consume stream Aborted #{Log.fingerprint io} into #{into_path || into}"
         io.abort $! if io.respond_to? :abort
-        into.close if into.respond_to?(:closed?) && ! into.closed?
+        into.close if into_close && into.respond_to?(:closed?) && ! into.closed?
         FileUtils.rm into_path if into_path and clean and File.exist?(into_path)
       rescue Exception
         Thread.current["exception"] = true
         Log.low "Consume stream Exception reading #{Log.fingerprint io} into #{into_path || into} - #{$!.message}"
         exception = (io.respond_to?(:stream_exception) && io.stream_exception) ? io.stream_exception : $!
         io.abort exception if io.respond_to? :abort
-        into.close if into.respond_to?(:closed?) && ! into.closed?
+        into.close if into_close && into.respond_to?(:closed?) && ! into.closed?
         into_path = into if into_path.nil? && String === into
         FileUtils.rm into_path if into_path and clean and File.exist?(into_path)
         raise exception
@@ -134,6 +142,8 @@ module Open
             end
           end
 
+          # EOF alone does not establish a successful producer exit.
+          content.join if content.respond_to?(:join) and not Path === content and not (content.respond_to?(:joined?) && content.joined?)
           begin
             Misc.insist do
               Open.mv tmp_path, path, lock_options
@@ -143,7 +153,6 @@ module Open
           end
 
           Open.touch path if File.exist? path
-          content.join if content.respond_to?(:join) and not Path === content and not (content.respond_to?(:joined?) && content.joined?)
 
           Open.notify_write(path)
         rescue Aborted
@@ -275,11 +284,13 @@ module Open
 
     filename = stream.filename if stream.respond_to? :filename
 
+    ready = Queue.new
     splitter_thread = Thread.new(Thread.current) do |parent|
       begin
         Thread.current.report_on_exception = false
         Thread.current["name"] = "Splitter #{Log.fingerprint stream}"
 
+        ready.pop # All branches must be abortable before the first read.
         skip = [false] * num
         while block = stream.read(BLOCK_SIZE)
 
@@ -369,6 +380,7 @@ module Open
       end
     end
 
+    ready << true
     out_pipes
   end
 

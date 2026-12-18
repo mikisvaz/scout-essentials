@@ -157,21 +157,17 @@ end
 - `Persist.persist(..., :canfail => true)` — exceptions from the block are
   caught; the persist file is removed and `nil` is returned
   (`lib/scout/persist.rb:63-100`; `persist canfail => nil`, `file removed: true`).
-- `ConcurrentStream` `no_fail: true` — a non-success
-  `Process::Status` from a joined thread is logged at low level instead of
-  raising `ConcurrentStreamProcessFailed`
-  (`lib/scout/concurrent_stream.rb:113`).
-- `CMD`'s `no_fail` similarly suppresses both `ProcessFailed` from a thread
-  join and exceptions during join.
-
-The distinction matters when composing: a `no_fail` stream that dies
-produces no exception at join time, so downstream persistence will
-happily write empty output unless the producer itself is aborted.
+- `ConcurrentStream` with `no_fail: true` suppresses a failed process
+  status and logs joined worker exceptions at low severity. A stored
+  stream exception can still surface. Suppressing a status can allow
+  downstream code to persist empty or incomplete output.
 
 ## Cleanup guarantees, and their real limits
 
-`Open.sensible_write` is the model of a real guarantee: temp file + lock +
-`ensure` that removes both. But cleanup is not uniform across the gem:
+`Open.sensible_write` joins a joinable producer before moving its
+temporary file. Its cleanup attempts to remove the temporary file and
+release the write lock. [Streaming persistence](LockingAndConcurrency.md#keeplocked--streaming-persistence)
+also involves a separate cache-key lock.
 
 - **`TmpFile.with_file` leaks the temp file when the block raises** — there
   is no `ensure` around the `yield` (`lib/scout/tmpfile.rb:34-48`); the

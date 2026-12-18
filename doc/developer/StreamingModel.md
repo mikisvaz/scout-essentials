@@ -1,235 +1,171 @@
-# Streaming Model
+# Streaming model
 
-This page documents the streaming model implemented in
-`lib/scout/concurrent_stream.rb` and `lib/scout/open/stream.rb` from the inside:
-how a stream is constructed, how the two lifecycle callbacks compose, how abort
-and join interact, and how errors travel. The user-facing surface is
-[Handling Streams](../user/HandlingStreams.md); the producer side is
-[Running Commands](../user/RunningCommands.md).
+A Scout stream is an IO that can deliver the result of a computation while
+that computation is still running. A consumer can start on the first row.
+To trust the result, it must also establish how the producer finished.
 
-## The core idea
+For example, a command can write all its rows, close stdout, then fail while
+checking a checksum. The reader sees exactly the same bytes and EOF as it
+would on success. The process waiter supplies the missing fact at `join`.
 
-A "stream" here is an ordinary IO object (a pipe read end from a subprocess, a
-`StringIO`, a `File`) extended with the `ConcurrentStream` **module**. The
-module does not replace the IO; it adds bookkeeping about who is producing the
-data and what must happen when the data is finished:
+For public usage see [Handling streams](../user/HandlingStreams.md) and
+[Running commands](../user/RunningCommands.md). For the implementation start
+with [ConcurrentStream](../../lib/scout/concurrent_stream.rb) and
+[Open's stream helpers](../../lib/scout/open/stream.rb).
 
-- `threads` / `pids` — the producers feeding this end,
-- `callback` / `abort_callback` — what to run on success / on abort,
-- `std_err`, `log`, `exit_status`, `filename`, `lock`, `next`, `pair`.
+## Follow the bytes and the waits
 
-Everything hangs off `ConcurrentStream.setup`, and most of the model is about
-what setup, join and abort do with that state.
+In a pipeline, bytes travel towards the consumer. To establish success,
+follow the waits in the opposite direction. Each stage is responsible for
+finishing the upstream computations it uses.
 
-## `ConcurrentStream.setup` is idempotent and accumulative
-
-```ruby
-def self.setup(stream, options = {}, &block)   # concurrent_stream.rb:12
+```mermaid
+flowchart LR
+    Producer -->|bytes| Transform
+    Transform -->|rows| Consumer
+    Consumer -.->|waits for| Transform
+    Transform -.->|waits for| Producer
 ```
 
-`setup` extends the object unless it already is a `ConcurrentStream`, then:
+1. The reader drains the output while the producer can still write. Joining
+   first can block forever if the producer fills the pipe.
+2. The writer closes its end when it finishes writing. The reader sees EOF
+   after all writer descriptors are closed and buffered data has been read.
+   A writer inherited by a fork can delay EOF.
+3. The reader joins the associated work. A failed exit or worker exception
+   can invalidate every row already read.
+4. If the reader cannot continue, it should abort the affected computation.
+   An upstream broken pipe may be a consequence of that decision. Look for
+   the failure that caused the reader to stop.
 
-- `threads ||= []`, `pids ||= []`, and new values are **concatenated** onto the
-  existing arrays — a second `setup` adds producers, it does not replace them
-  (`idempotent setup: cs? true
-  threads=1 pids=[4]`, `after 2nd threads arg: 2`).
-- `std_err` is **reset to `""`** on every setup.
-- `autojoin`, `no_fail`, `next`, `pair`, `filename`, `lock` are only assigned
-  when the corresponding option is non-nil, so an existing value survives.
-- **The block becomes a callback**: a block passed to `setup` is treated as
-  `callback` and *composed* with any existing callback, so the new block runs
-  after the old one (observed `[:block, :block2]`).
+There is no universal close order. Closing a writer lets a reader finish.
+Closing a reader early can discard data or break a writer. Waiting before
+draining can prevent either side from finishing.
 
-This is why `Open.open_pipe` (thread mode) can call `setup` on both ends and
-still compose a user callback, and why `add_callback` composes the same way.
+## What the IO carries
 
-## Callbacks: `callback`, `add_callback`, `abort_callback`
+`ConcurrentStream.setup` extends the existing object. A later call can add
+another worker or callback. Repeating the same registration can add it twice.
 
-There are two callback slots, each holding a single (possibly chained) Proc:
+| State | Role |
+| --- | --- |
+| `threads`, `pids` | Work to join, including helpers such as the stderr reader |
+| `callback`, `abort_callback` | Actions on successful completion or cancellation |
+| `stream_exception`, `aborted?`, `joined?` | Recorded error and lifecycle flags |
+| `pair` | Opposite end of a threaded pipe for abort propagation |
+| `next` | Next available reader of a persisted result |
+| `filename`, `log`, `std_err`, `exit_status` | Diagnostic context, where available |
+| `lock` | Optional lock released by this stream on join or abort |
 
-- `callback` (a.k.a. the join callback) — run by `join_callback`, which is
-  called from `join` and is skipped if the stream is already joined; it is
-  cleared (`@callback = nil`) after running so it fires once.
-- `abort_callback` — run by `abort(exception)` with the abort exception, then
-  discarded together with `callback`.
+Setup preserves existing stderr and abort state. It appends workers and
+composes callbacks in registration order. A block supplied to setup is a
+success callback, as is a block passed to `add_callback`. Assigning a callback
+slot directly replaces its previous value. `annotate` forwards selected
+workers, callbacks and options to another IO. It does not duplicate the
+underlying computation.
 
-`ConcurrentStream#add_callback(&block)` wraps the current callback so the new
-block runs **after** the old one — the same composition `setup` uses:
+### Read, close and join
 
-```ruby
-stream.add_callback { cleanup_a }
-stream.add_callback { cleanup_b }   # join runs a, then b
+`read` with `autojoin` checks for EOF and can close and join before returning.
+`close` with `autojoin` can itself join. Other IO methods such as
+`readpartial` do not go through this override. When changing a reader,
+identify who performs the final join. [Open.consume_stream](../../lib/scout/open/stream.rb)
+uses `readpartial` and explicitly joins its source after draining it.
+
+`join` waits for registered threads except the current one, checks remaining
+child PIDs, raises any stored error, runs the success callback and closes
+the IO if necessary. Its cleanup marks the stream joined and attempts to
+release its lock even on failure. **A true joined flag alone cannot establish
+success.** The normal join path never follows `pair`.
+
+`no_fail` suppresses specific worker and status failures during join. A
+previously recorded stream exception can still be raised. In
+[CMD.cmd](../../lib/scout/cmd.rb), an omitted `autojoin` takes its value from
+`no_wait`. Set it explicitly when the distinction matters.
+
+### Which failure can cross the boundary?
+
+| Producer | What the reader can recover |
+| --- | --- |
+| `Open.open_pipe` with a thread | Joining the Ruby thread can re-raise the writer's exception with its backtrace. |
+| `Open.open_pipe(true)` | The child logs its exception and exits. The parent checks its status with `waitpid`. |
+| `CMD.cmd(..., pipe: true)` | The Open3 waiter returns a process status. A failed status can raise `ConcurrentStreamProcessFailed` even though the thread joined successfully. |
+
+In command mode the waiter has already reaped the process. Its PID is
+removed from the pending list. A signal can leave `exit_status` nil.
+A separate thread drains stderr. `log` holds the last captured line and
+`save_stderr` can retain more context. Shell redirection to a file bypasses
+this reader. A terminal displaying that file tells you nothing about what
+the waiter received. Neither status nor stderr transports a Ruby exception
+object between processes.
+
+### Abort and cleanup
+
+`stream_raise_exception` delegates to `abort(error)`. Abort retains an
+existing error, marks the stream with `AbortedStream` and runs the abort
+callback with the recorded reason. Repeated aborts skip the shutdown work.
+Callbacks added after failure may need to inspect `aborted?` themselves.
+
+The abort path interrupts and joins helpers, signals remaining child PIDs
+with INT and propagates to a paired end. Signalling a child does not prove it
+has exited. Nested cleanup attempts to unlock even if closing raises.
+`ConcurrentStream.process_stream` aborts on a block failure before the
+normal close and join sequence can obscure the block exception.
+
+`Aborted` is an exception used to stop work. `AbortedStream` is a marker
+module whose `exception` can identify the upstream cause. A cancellation can
+carry no error. `Open.sensible_write` and `Open.consume_stream` handle
+`Aborted` separately. In `Open.consume_stream(io, false, destination, false)` the fourth argument
+keeps the caller's destination IO open, including on failure.
+
+## One producer, several readers
+
+[Persist.persist](../../lib/scout/persist.rb) uses
+`Open.tee_stream_thread_multiple` to save a result while dependent work
+processes it. The main pipe feeds the saver. Each additional pipe gives a
+consumer its own copy of the bytes.
+
+```mermaid
+flowchart TD
+    Producer -->|blocks| Splitter
+    Splitter -->|main pipe| Saver
+    Splitter -->|copy A| ReaderA
+    Splitter -->|copy B| ReaderB
+    Saver -->|publish| Result
+    ReaderA -.->|joins| Saver
+    ReaderB -.->|joins| Saver
 ```
 
-(`add_callback order: [:first,
-:second]`). There is no `add_abort_callback`;
-`abort_callback = proc { |exception| ... }` replaces the slot (only `setup`
-with an `:abort_callback` option composes it).
+1. The splitter waits until the tee branches have their stream bookkeeping
+   and callbacks. It then writes each block to the branches in turn.
+2. On normal exhaustion it joins the source and closes the main writer.
+   The saver can now finish reading. The main stream's success callback
+   closes the remaining writers.
+3. The saver finishes the temporary file and publishes the result.
+   A copy can see EOF before publication. Persist registers the saver
+   thread on the copies so their joins also wait for this work.
+4. The saver releases the persistence lock in its cleanup. See
+   [lock ownership](LockingAndConcurrency.md#keeplocked--streaming-persistence)
+   for the handoff and early failure case.
 
-## `join`: threads, pids, callbacks, close — never the pair
+**Every live branch needs a reader or a cancellation path.** If reader B
+never starts, its pipe can fill. The splitter then cannot feed A or the
+saver. Waiting for A to finish before starting B can therefore deadlock.
+Small examples often fit entirely in the buffers. Test with several MiB and
+start the readers concurrently. For the workflow side see
+[streamed steps](https://github.com/mikisvaz/scout-gear/blob/main/doc/developer/WorkflowEngine.md#streamed-steps).
 
-```ruby
-def join        # concurrent_stream.rb:146
-  join_threads; join_pids
-  raise stream_exception if stream_exception
-  join_callback
-  close unless closed?
-ensure
-  @joined = true
-  lock.unlock if lock && lock.locked?
-  raise stream_exception if stream_exception
-end
-```
+## When a test stalls
 
-- `join_threads` waits for each producer thread (skipping the current thread).
-  If a thread returned a failed `Process::Status` it raises
-  `ConcurrentStreamProcessFailed`; a thread that died with an exception is
-  routed through `stream_raise_exception` unless `no_fail`.
-- `join_pids` `Process.waitpid`s each pid, records `self.exit_status`, raises
-  `ConcurrentStreamProcessFailed` for a bad status unless `no_fail`, and
-  **empties `@pids`** — so `exit_status` is only ever accurate right here.
-- `join` never touches `@pair`. The pair is the *other end of the same pipe*
-  (see below) and is joined/aborted through `abort` propagation, not through
-  `join`.
+Identify the last operation each participant can complete. A reader
+waiting for EOF needs all writers closed. A blocked writer needs its reader
+to drain or cancel. A join needs the worker to return. A lock contender
+needs the owner to release the lock or its refresh to stop.
 
-`close` (concurrent_stream.rb:230) is a thin wrapper: with `autojoin` it closes
-and then joins when the stream is at EOF or already closed, converting a close
-failure into `abort` + `join` + `stream_raise_exception`; without `autojoin` it
-just closes, swallowing `IOError`.
-
-## `no_fail`
-
-`no_fail` silences every join-time failure path:
-
-- a producer thread's failed status does not raise
-  `ConcurrentStreamProcessFailed`,
-- a dead producer thread is logged at `Log.low` ("Not failing on exception
-  joining thread") instead of being escalated,
-- `join_pids` does not raise for a non-zero exit status.
-
-`CMD.cmd` propagates `:no_fail` to the stream and **defaults `autojoin` to
-`no_fail`** (`cmd.rb:219`, `:autojoin => no_fail`), which is why a `no_fail`
-pipe that is simply read does not blow up at close time.
-
-## `abort`: idempotent, and it propagates to `pair`
-
-```ruby
-def abort(exception = nil)   # concurrent_stream.rb:204
-```
-
-`abort` is the deliberate early-stop path. It:
-
-1. records `stream_exception ||= exception`,
-2. marks the object with `AbortedStream.setup(self, exception)` and sets
-  `@aborted = true`; a second call only logs (`Already aborted stream`) and
-  returns — **idempotent**:
-  `abort idempotent: aborted? true`, `second abort: no raise, aborted? true`),
-3. runs `abort_callback` with the exception,
-4. `abort_threads`: raises `Aborted` (or the given exception) in each producer
-  thread and joins them — this is what unblocks a producer stuck writing to a
-  pipe nobody reads,
-5. `abort_pids`: sends `SIGINT` to each pid,
-6. clears both callbacks,
-7. **propagates to `@pair`** if it responds to `abort` and is not already
-  aborted — killing one end of an `Open.open_pipe` pair takes down the other,
-8. closes and unlocks in `ensure`.
-
-Producers are expected to `rescue Aborted` and finish quietly; `Open.grep`,
-`consume_stream` and `sensible_write` all do.
-
-## `stream_raise_exception`: the failure amplifier
-
-```ruby
-def stream_raise_exception(exception)   # concurrent_stream.rb:281
-  self.stream_exception = exception
-  threads.each { |thread| thread.raise exception }
-  self.abort
-end
-```
-
-This is how one failing producer takes the whole stream down: the exception is
-stored in `stream_exception` (so a later `join`/`read` re-raises it even if the
-current frame recovers), it is raised in every producer thread, and the stream
-is aborted. `join_threads` and `join_pids` call it, and `ConcurrentStreamProcessFailed`
-carries the offending `pid` plus the stream.
-(`stream_raise_exception raised: demo`, `stream_exception set: #<Aborted: demo>`,
-`no_fail join of failed: no raise`).
-
-## `ConcurrentStream.process_stream`
-
-```ruby
-def self.process_stream(stream, close: true, join: true, message: "process_stream",
-                        **kwargs, &block)
-```
-
-The standard producer wrapper (concurrent_stream.rb:286): it sets the stream up
-with `kwargs`, runs the block, and in an `ensure` closes and joins the stream as
-requested. `Aborted` and any other exception are logged, the stream is aborted
-with the exception, and the exception is re-raised. `Open.open_pipe` (thread
-mode) and `Open.sort_stream` are built on it.
-(`process_stream: "z\ny\nx\n" src joined=true src closed=true`).
-
-## `AbortedStream` and recovering the original cause
-
-`AbortedStream` is not an exception class: it is a **marker module** with an
-`exception` accessor (`concurrent_stream.rb:4-9`). `abort` marks the stream with
-it so downstream code can tell "this stream was aborted" apart from "this IO is
-just closed", and can ask what the real cause was:
-
-```ruby
-content.abort(my_error)          # stream.exception == my_error
-...
-exception = (AbortedStream === content and content.exception) ? content.exception : $!
-```
-
-That exact snippet is what `Open.sensible_write` uses: when copying a stream
-into its tmp file raises, it recovers the original upstream exception from the
-marker and re-raises *that* (deleting the target and tmp file), while a plain
-`Aborted` is swallowed and cleaned up.
-
-## `pair` means pipe ends, not stdout/stderr
-
-`ConcurrentStream#pair` is set by `Open.open_pipe` (thread mode) on both ends of
-the pipe it just created: `setup(sin, :pair => sout)` and
-`setup(sout, :pair => sin)` (open/stream.rb:230-231). It exists so `abort` on
-one end can propagate to the other. **It has nothing to do with "a paired
-stdout/stderr stream"** — there is no such object in this repo.
-
-Likewise, in `CMD.cmd` pipe mode the child's **stderr is drained by a thread**
-(an `err_thread` registered on the returned stream when a severity or
-`save_stderr` asks for it), not by a second stream. Per-stream diagnostics live
-in `std_err` (filled by `:save_stderr`) and `log` (last stderr line); log
-messages themselves go to the Log logfile / STDERR.
-
-## `next`
-
-`next` is a forward link to the stream that logically follows this one
-(`setup` assigns it from `:next`). It lets a helper hand you a derived stream
-while keeping a pointer at the original, so bookkeeping (`filename`, locks,
-`annotate`) can be traced back along the chain. `ConcurrentStream#annotate`
-copies `threads`, `pids`, `callback`, `abort_callback`, `filename`, `autojoin`
-and `lock` onto another stream — used by `Open.line_monitor_stream` and
-annotation-style code.
-
-## Reading between the lines
-
-`read` (concurrent_stream.rb:246) wraps `IO#read` so that an exception is
-recorded in `stream_exception`, the stream aborted and the recorded exception
-re-raised; when `autojoin` is set it polls `eof?` and closes/joins once the
-producer is done. This is what makes a `:pipe => true` result behave like a
-plain IO for `.read`/`.each` while still cleaning up its producers.
-
-## Where this is used
-
-- `CMD.cmd` — `:pipe => true` produces these streams
-  ([Running Commands](../user/RunningCommands.md)).
-- `Open.open_pipe`, `Open.tee_stream`, `Open.sort_stream`,
-  `Open.line_monitor_stream`, `Open.collapse_stream`, `Open.consume_stream`,
-  `Open.sensible_write` — the helpers documented in
-  [Handling Streams](../user/HandlingStreams.md).
-- `Open.grep` composes `CMD.cmd` + `:post`; its `force_close` call is a dead
-  `respond_to?` guard (no such method exists in this repo).
-- For the module dependency graph, see
-  [Architecture](Architecture.md#modules-and-dependencies); for cross-repo
-  concepts (TSV, Step, Workflow, HPC) see the
-  [attribution table](Architecture.md#ecosystem-boundaries-and-attribution).
+Use an external timeout around experiments that may block. A timeout is a
+test failure even when no incorrect output appeared. Check that the job
+can be retried, a new owner can acquire the lock, and no partial result
+was accepted. Exercise failure before the first read, after partial output
+and after the final byte. See [completion tests](../../test/scout/test_stream_completion.rb),
+[tee tests](../../test/scout/open/test_stream.rb) and
+[command tests](../../test/scout/test_cmd.rb).

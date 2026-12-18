@@ -31,9 +31,9 @@ value is deserialized and returned without running the block.
   is compared with the cache's.
 - `:memory` type + `MEMORY_CACHE` — in-process memoization with the same
   API; `Persist.memory("key", key: k) { ... }` is the shorthand.
-- `KeepLocked` — when passed, the persist lock is held across the whole
-  read/serialize cycle, preventing readers from seeing a half-written cache
-  file.
+- For a streamed result, `KeepLocked` transfers responsibility for the
+  persistence lock to the saver. It releases the lock after publication
+  or during failure cleanup. See [streaming persistence](LockingAndConcurrency.md#keeplocked--streaming-persistence).
 - `:canfail` — on failure (of the computation, not of the lookup) the error
   is swallowed and `nil` is returned instead of raising.
 - **Error path**: unless `DontPersist` is raised, a failing block leaves no

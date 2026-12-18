@@ -389,8 +389,11 @@ module CMD
               # interrupted with the timeout exception itself: if they died
               # with any other exception, joining them would overwrite
               # stream_exception and hide the timeout
-              sout.abort timeout_exception if sout.respond_to?(:abort) && ! sout.joined?
-              reap_timeout_pid.call
+              begin
+                sout.abort timeout_exception if sout.respond_to?(:abort) && ! sout.joined?
+              ensure
+                reap_timeout_pid.call
+              end
             else
               # Unblock the thread running CMD.cmd immediately; the kill and
               # the clean-up of the internal stream happen in its rescue path

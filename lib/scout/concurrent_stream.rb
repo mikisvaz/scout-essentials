@@ -23,7 +23,7 @@ module ConcurrentStream
     stream.pids.concat(Array === pids ? pids : [pids]) unless pids.nil? or pids.empty?
     stream.autojoin = autojoin unless autojoin.nil?
     stream.no_fail = no_fail unless no_fail.nil?
-    stream.std_err = ""
+    stream.std_err ||= ""
 
     stream.next = next_stream unless next_stream.nil?
     stream.pair = pair unless pair.nil?
@@ -44,9 +44,12 @@ module ConcurrentStream
     if abort_callback
       if stream.abort_callback
         old_abort_callback = stream.abort_callback
-        stream.abort_callback = Proc.new do
-          old_abort_callback.call
-          abort_callback.call
+        stream.abort_callback = Proc.new do |error|
+          begin
+            old_abort_callback.arity == 0 ? old_abort_callback.call : old_abort_callback.call(error)
+          ensure
+            abort_callback.arity == 0 ? abort_callback.call : abort_callback.call(error)
+          end
         end
       else
         stream.abort_callback = abort_callback
@@ -57,7 +60,7 @@ module ConcurrentStream
 
     stream.lock = lock unless lock.nil?
 
-    stream.aborted = false
+    stream.aborted = false if stream.aborted.nil?
 
     stream
   end
@@ -89,23 +92,20 @@ module ConcurrentStream
         next if t == Thread.current
         begin
           t.join
-          if Process::Status === t.value
-            if ! (t.value.success? || no_fail)
-
-              if log
-                if std_err && log.length < 10 && !(log.downcase.include?("error") || log.downcase.include?('exception'))
-                  exception_line = std_err.split("\n").reverse.find{|line| line.downcase.include?("error") || line.downcase.include?('exception') || line.include?('::') }
-                end
-                if exception_line
-                  msg = "Error joining #{self.filename || self.inspect}. Exception line: #{exception_line}"
-                else
-                  msg = "Error joining #{self.filename || self.inspect}. Last log line: #{log}"
-                end
-              else
-                msg = "Error joining #{self.filename || self.inspect}"
-              end
-
-              raise ConcurrentStreamProcessFailed.new t.pid, msg, self
+          status = t.value
+          if Process::Status === status
+            # Open3's waiter already reaped this child.
+            pid = status.pid
+            @pids.delete(pid) if @pids
+            self.exit_status = status.exitstatus
+            unless status.success? || no_fail
+              detail = status.signaled? ? "signal #{status.termsig}" : "exit #{status.exitstatus}"
+              line = nil
+              std_err.to_s.each_line { |l| line = l if l.b.match?(/error|exception/i) }
+              line ||= log
+              msg = "Command #{detail}"
+              msg << ". #{line.strip}" unless line.to_s.strip.empty?
+              raise ConcurrentStreamProcessFailed.new(pid, msg, self)
             end
           end
         rescue Exception
@@ -176,14 +176,24 @@ module ConcurrentStream
       next if t == Thread.current
       next if t["aborted"]
       t["aborted"] = true
-      exception = exception.nil? ? Aborted.new : exception
+      exception ||= Aborted.new
       Log.debug "Aborting thread #{Log.fingerprint(t)} with exception: #{exception}"
-      t.raise(exception)
-      aborted_threads << t
+      begin
+        t.raise(exception)
+        aborted_threads << t
+      rescue ThreadError => error
+        Log.low "Error signalling stream helper: #{error.message}"
+      end
     end
 
     aborted_threads.each do |t|
-      t.join
+      begin
+        t.join
+      rescue Exception => error
+        # Thread#join re-raises the cancellation sent above.
+        raise unless error.equal?(exception) || StandardError === error
+        Log.low "Error stopping stream helper: #{error.message}" unless error.equal?(exception)
+      end
     end
   end
 
@@ -200,6 +210,7 @@ module ConcurrentStream
 
   def abort(exception = nil)
     self.stream_exception ||= exception
+    exception = stream_exception
     if @aborted
       Log.medium "Already aborted stream #{Log.fingerprint self} [#{@aborted}]"
       return
@@ -209,23 +220,25 @@ module ConcurrentStream
     AbortedStream.setup(self, exception)
     @aborted = true
     begin
-      @abort_callback.call exception if @abort_callback
-
-      abort_threads(exception)
-      abort_pids
-
-      @callback = nil
-      @abort_callback = nil
-
-      if @pair && @pair.respond_to?(:abort) && ! @pair.aborted?
-        Log.medium "Aborting pair stream #{Log.fingerprint self}: #{Log.fingerprint @pair }"
-        @pair.abort exception
+      begin
+        @abort_callback.call exception if @abort_callback
+      ensure
+        @callback = @abort_callback = nil
+        begin
+          abort_threads(exception)
+        ensure
+          begin
+            abort_pids
+          ensure
+            @pair.abort(exception) if @pair && @pair.respond_to?(:abort) && !@pair.aborted?
+          end
+        end
       end
     ensure
-      close unless closed?
-
-      if lock and lock.locked?
-        lock.unlock
+      begin
+        close unless closed?
+      ensure
+        lock.unlock if lock && lock.locked?
       end
     end
   end
@@ -279,11 +292,8 @@ module ConcurrentStream
   end
 
   def stream_raise_exception(exception)
-    self.stream_exception = exception
-    threads.each do |thread|
-      thread.raise exception
-    end
-    self.abort
+    # abort propagates to helpers, skipping the current thread.
+    abort(exception)
   end
 
   def self.process_stream(stream, close: true, join: true, message: "process_stream", **kwargs, &block)
@@ -291,9 +301,18 @@ module ConcurrentStream
     begin
       begin
         yield
+      rescue Exception => primary
+        # A failed block must cancel its producer before waiting for it.
+        begin
+          stream.abort(primary) unless stream.aborted?
+        ensure
+          raise primary
+        end
       ensure
-        stream.close if close && stream.respond_to?(:close) && ! (stream.respond_to?(:closed?) && stream.closed?)
-        stream.join if join && stream.respond_to?(:join) && ! stream.joined?
+        unless stream.aborted?
+          stream.close if close && stream.respond_to?(:close) && ! (stream.respond_to?(:closed?) && stream.closed?)
+          stream.join if join && stream.respond_to?(:join) && ! stream.joined?
+        end
       end
     rescue Aborted
       Log.low "Aborted #{message}: #{$!.message}"
